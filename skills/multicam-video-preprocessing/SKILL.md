@@ -32,9 +32,9 @@ This skill synchronizes 2 to 6 camera angles, generates AI rough-cut decisions w
 | Step | Script | Core Module (`scripts/modules/`) | Function |
 | :--- | :--- | :--- | :--- |
 | **Step 1** | `scripts/multicam_pipeline.py` | `audio_sync.py`, `audio_normalizer.py`, `video_composer.py` | MFCC Acoustic Sync + Subframe Refinement (`<0.125ms`), EBU R128 (`-14 LUFS`), Synced Masters, Multi-in-One Full Grid (`multicam_merged_full.mp4`) |
-| **Step 2** | `scripts/generate_edl.py` | `llm_client.py`, `gcp_client.py`, `video_segmenter.py`, `progress.py`, `edl_validator.py`, `assets/edl_interview_template.md` | Vertex AI Gemini 4 Hydrogen (`gemini-4-hydrogen`, `1M` context, `65,536` `max_output_tokens`, `MEDIA_RESOLUTION_LOW`, dynamic `thinking_level`) + Silence-Aware 30-40m Segmentation + EDL Validation -> `edl_full.csv` + Report |
-| **Step 3A** | `scripts/export_fcp7_xml.py` | `reporter.py`, `time_utils.py`, `edl_validator.py` | Full-length EDL CSV -> FCP7 XML (`final_cut_full.xml`) for DaVinci / Premiere (EDL validation, NTSC float fps & drop-frame support) |
-| **Step 3B** | `scripts/edl_to_video.py` | `video_composer.py`, `edl_validator.py` | Hardware-accelerated clip cutting directly from synced masters -> `final_cut_full.mp4` (with EDL validation) |
+| **Step 2** | `scripts/generate_edl.py` | `llm_client.py`, `gcp_client.py`, `video_segmenter.py`, `camera_framing.py`, `edl_layout.py`, `progress.py`, `edl_validator.py`, `assets/edl_interview_template.md` | Automatic Keyframe Subject Framing & Eyeline Calibration (`camera_framing.json`) + Vertex AI Gemini 4 Hydrogen (`gemini-4-hydrogen`, `1M` context, `65,536` `max_output_tokens`, `MEDIA_RESOLUTION_LOW`, dynamic `thinking_level`) + Silence-Aware 30-40m Segmentation + Eyeline Normalization + EDL Validation -> `edl_full.csv` + Report |
+| **Step 3A** | `scripts/export_fcp7_xml.py` | `reporter.py`, `time_utils.py`, `edl_layout.py`, `camera_framing.py`, `edl_validator.py` | Full-length EDL CSV -> FCP7 XML (`final_cut_full.xml`) for DaVinci Resolve / Premiere Pro (native V1+V2 split-screen `Basic Motion` + `Crop` filters, NTSC float fps & drop-frame support) |
+| **Step 3B** | `scripts/edl_to_video.py` | `video_composer.py`, `edl_layout.py`, `camera_framing.py`, `edl_validator.py` | Hardware-accelerated clip cutting & on-demand FFmpeg split-screen composition directly from synced masters -> `final_cut_full.mp4` (with EDL validation) |
 
 ---
 
@@ -62,8 +62,12 @@ This skill synchronizes 2 to 6 camera angles, generates AI rough-cut decisions w
    - `gcp_client.py` stages media to **Google Cloud Storage** (`gs://multicam-video-${PROJECT_ID}/raw/`) with SHA-256 hash caching, a 2-day GCS Bucket Lifecycle auto-deletion policy, and optional `--cleanup-gcs` immediate deletion.
 7. **Deterministic EDL Semantic Validation & `--strict-edl` Safeguard**:
    - `edl_validator.py` runs 8 structural checks before disk write in `generate_edl.py` and upon EDL load in `export_fcp7_xml.py` and `edl_to_video.py`.
-   - It checks 6 ERROR codes (`E_NO_ROWS`, `E_PARSE_TIME`, `E_NEGATIVE_DURATION`, `E_NON_MONOTONIC`, `E_OVERLAP`, `E_EMPTY_CAMERA`) and 2 WARN codes (`W_UNKNOWN_CAMERA`, `W_GAP`).
+   - It checks 6 ERROR codes (`E_NO_ROWS`, `E_PARSE_TIME`, `E_NEGATIVE_DURATION`, `E_NON_MONOTONIC`, `E_OVERLAP`, `E_EMPTY_CAMERA`) and 2 WARN codes (`W_UNKNOWN_CAMERA`, `W_GAP`) across both single cameras (`CAM1`) and universal composite specs (`SPLIT:LEFT+RIGHT`, comma-free).
    - Pass `--strict-edl` to exit with code `1` on any ERROR (`generate_edl.py` writes outputs to disk before exiting for inspection). Pass `--lang` (`en` or `zh-TW`), `--edl-max-gap-sec` (default `0.05`), and `--edl-known-cameras` (default `^CAM\d+$`) to customize validation.
+8. **Universal Split-Screen Composite Architecture & Automatic Subject/Eyeline Calibration**:
+   - Supports side-by-side dual-camera shots via `SPLIT:LEFT+RIGHT` in `Best_Camera` (preserving the 5-column CSV schema and extensible to future layouts). In `edl_interview_template.md`, dual-speaker simultaneous speech (`>= 2.5s`) or rapid back-and-forth banter triggers a physical two-shot camera when available, or `SPLIT:LEFT+RIGHT` otherwise (while still filtering 1–2s brief interjections).
+   - Stage 2 samples high-resolution keyframes and calls Vertex AI Gemini structured JSON (zero extra local CV packages) to generate `camera_framing.json` (`subject_center_x`, `facing_direction`, `shot_type`). When two split cameras have opposite facing directions, deterministic eyeline normalization ensures face-to-face placement (`-> | <-`) without ever mirroring same-direction panelists.
+   - Stage 3A (`export_fcp7_xml.py`) keeps single-track V1 XML for single-cam EDLs and emits native dual-track V1+V2 with FCP7 XML v4 `Basic Motion` + `Crop` filters (DaVinci Resolve primary, Premiere Pro compatible) aligned to `subject_center_x` and `--split-gap` (default `4px`). Stage 3B (`edl_to_video.py`) renders `SPLIT:` segments on demand with identical geometry and concatenates cleanly into `final_cut_full.mp4`.
 
 ---
 
@@ -178,6 +182,9 @@ flowchart TD
 | `--lang` | `en` | Language for the EDL validation report (`en`, `zh-TW`) |
 | `--edl-max-gap-sec` | `0.05` | Maximum allowed gap in seconds between consecutive EDL cuts |
 | `--edl-known-cameras` | `^CAM\d+$` | Comma-separated expected camera names (`CAM1,CAM2,...`) |
+| `--no-auto-framing` | `False` | Skip automatic keyframe subject framing & eyeline calibration (`camera_framing.json`) |
+| `--refresh-framing` | `False` | Force re-calibration of `camera_framing.json` even when cached |
+| `--framing-samples` | `3` | Number of keyframes sampled per camera for framing calibration |
 | `--cleanup-gcs` | `False` | Immediately delete staged grid video from GCS after completion |
 
 ### 3. Stage 3A — `export_fcp7_xml.py`
@@ -190,6 +197,10 @@ flowchart TD
 | `--fps` | `30.0` | Sequence frame rate (`23.976`, `24`, `25`, `29.97`, `30`, `50`, `59.94`, `60`) |
 | `--drop-frame` | `False` | Enable drop-frame timecode (`DF`) for NTSC sequences |
 | `--use-raw-media` | `False` | Link to original raw camera files using `multicam_sync.json` offsets |
+| `--split-style` | `crop` | Split-screen framing style: `crop` (50/50 subject-centered) or `fit` (16:9 dual box) |
+| `--split-gap` | `4` | Center black divider width in pixels for split-screen shots (`0` for seamless) |
+| `--framing-json` | Auto-discover | Path to `camera_framing.json` (auto-discovered in media/EDL directory) |
+| `--camera-crop-x` | `None` | Manual normalized horizontal subject center overrides (`CAM1=0.35,CAM2=0.65`) |
 | `--strict-edl` / `--lang` | `False` / `en` | Enforce strict EDL validation and set report language |
 
 ### 4. Stage 3B — `edl_to_video.py`
@@ -199,5 +210,9 @@ flowchart TD
 | `--media-dir` | `<edl_dir>` | Directory containing synchronized camera masters (`CAM*_synced.mp4`) |
 | `-o`, `--output` | `final_cut_full.mp4` | Output rendered MP4 path |
 | `--encoder` | `h264_videotoolbox` | Hardware video encoder for single-pass rendering |
+| `--split-style` | `crop` | Split-screen framing style: `crop` (50/50 subject-centered) or `fit` (16:9 dual box) |
+| `--split-gap` | `4` | Center black divider width in pixels for split-screen shots (`0` for seamless) |
+| `--framing-json` | Auto-discover | Path to `camera_framing.json` (auto-discovered in media/EDL directory) |
+| `--camera-crop-x` | `None` | Manual normalized horizontal subject center overrides (`CAM1=0.35,CAM2=0.65`) |
 | `--strict-edl` / `--lang` | `False` / `en` | Enforce strict EDL validation and set report language |
 

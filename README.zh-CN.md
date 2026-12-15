@@ -194,7 +194,7 @@ flowchart TD
 3. **逐帧同步母带导出 (`CAM*_synced.mp4`)**：默认采用硬件加速重编码（`h264_videotoolbox` 或 `libx264`，`20 Mbps`），防止关键帧偏移。
 4. **全长轻量网格合成 (`multicam_merged_full.mp4`)**：将 2 至 6 机位合成为单一标记画布（$\le 1920 \times 1080$，每格 $\ge 640 \times 480$），采用 `10 fps`、`1.2 Mbps` 与 1 秒短 GOP 编码。
 
-### Stage 2：Gemini 4 Hydrogen 多模态粗剪决策与静音感知智能分段
+### Stage 2：Gemini 4 Hydrogen 多模态粗剪决策、双人分割与静音感知智能分段
 1. **片头倒计时与场记板剔除**：移除场记板、试音与开拍倒计时（`5, 4, 3, 2, 1`），验证 `[Global_Start_Time, Global_Start_Time + 2.0s]` 确保零倒计时残留，并在 `Global_End_Time` 裁除收工闲聊。
 2. **Gemini 4 Hydrogen 标准多模态推理**：
    - 默认采用模型 `gemini-4-hydrogen`（**Vertex AI Gemini 4 Hydrogen**），提供统一 `1M` Token 上下文窗口，并对思考与输出 Token 共享 `65,536` `max_output_tokens` 上限。
@@ -203,11 +203,14 @@ flowchart TD
    - 40 分钟（`2400s`）以内的视频以单次推理完成。
    - 超过 40 分钟的视频由 `generate_edl.py` 通过 `ffmpeg silencedetect` 与 RMS 能量波谷检测自然语音停顿点，无损切分至 `<output_dir>/_edl_chunks/`。
    - 系统将分段并行上传至 `gs://<bucket>/raw/edl_chunks/` 执行推理，平移时间码并拼接为单一 `edl_full.csv`，最后在 `finally` 块中删除本地与 GCS 临时分段。
-4. **8 项确定性 EDL 语义验证**：验证 `E_NO_ROWS`、`E_PARSE_TIME`、`E_NEGATIVE_DURATION`、`E_NON_MONOTONIC`、`E_OVERLAP`、`E_EMPTY_CAMERA`、`W_UNKNOWN_CAMERA` 与 `W_GAP`，并输出 `edl_full.csv` 与 `edl_full_report.md`。
+4. **双人左右分割与自动人物构图/视线校准 (`SPLIT:LEFT+RIGHT`)**：
+   - 通过高解析关键帧与既有 Vertex AI Gemini 结构化 JSON（零新增本地 CV 依赖），自动生成 `camera_framing.json`（人物水平中心 `subject_center_x`、视线朝向与景别）。
+   - 访谈模板在双人实质重叠发话（`>= 2.5s`）或高频来回交锋时，优先切换实体双人全景，若无则输出 `SPLIT:LEFT+RIGHT` 并自动确保相反朝向呈面对面排列（同向不翻转，1 至 2 秒简短附和仍不切镜）。
+5. **8 项确定性 EDL 语义验证**：验证 `E_NO_ROWS`、`E_PARSE_TIME`、`E_NEGATIVE_DURATION`、`E_NON_MONOTONIC`、`E_OVERLAP`、`E_EMPTY_CAMERA`、`W_UNKNOWN_CAMERA` 与 `W_GAP`（支持单机位与 `SPLIT:` 复合语法），并输出 `edl_full.csv` 与 `edl_full_report.md`。
 
 ### Stage 3A & 3B：导出 FCP7 XML 时间线与硬件加速渲染
-- **Stage 3A（主要路径）**：直接链接同步母带并建立 1:1 时间码映射（`start == in`, `end == out`），支持 NTSC 分数帧率（`23.976`, `29.97`, `59.94`）与丢帧时间码（Drop-Frame）。
-- **Stage 3B（次要路径）**：按需由同步母带执行单次硬件加速渲染，输出 `final_cut_full.mp4`。
+- **Stage 3A（主要路径）**：直接链接同步母带（或通过 `--use-raw-media` 链接原始文件）并建立 1:1 时间码映射（`start == in`, `end == out`），支持 NTSC 分数帧率（`23.976`, `29.97`, `59.94`）与丢帧时间码（Drop-Frame）；遇 `SPLIT:` 输出原生双轨 `V1+V2` 搭配 `Basic Motion` + `Crop` 滤镜（适配 DaVinci Resolve 与 Premiere Pro），支持 `--split-style crop|fit`、`--split-gap 4`、`--camera-crop-x`。
+- **Stage 3B（次要路径）**：按需由同步母带执行硬件加速渲染输出 `final_cut_full.mp4`，对 `SPLIT:` 区间以 FFmpeg 按需合成并与 Stage 3A 共用同一构图与分隔线几何。
 
 ---
 

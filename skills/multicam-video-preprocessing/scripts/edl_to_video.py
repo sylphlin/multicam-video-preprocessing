@@ -44,6 +44,18 @@ try:
         validate_edl_file,
         format_validation_report,
     )
+    from modules.edl_layout import (
+        DEFAULT_SPLIT_GAP_PX,
+        DEFAULT_SPLIT_STYLE,
+        SPLIT_LAYOUT,
+        VALID_SPLIT_STYLES,
+        build_split_ffmpeg_filter_complex,
+        compute_split_geometry,
+        parse_camera_crop_x_overrides,
+        parse_camera_spec,
+        resolve_camera_center_x,
+    )
+    from modules.camera_framing import FRAMING_FILENAME, load_camera_framing
     from modules.time_utils import format_seconds, ensure_ffmpeg_in_path
 except ImportError:
     from scripts.modules.edl_validator import (
@@ -51,6 +63,18 @@ except ImportError:
         validate_edl_file,
         format_validation_report,
     )
+    from scripts.modules.edl_layout import (
+        DEFAULT_SPLIT_GAP_PX,
+        DEFAULT_SPLIT_STYLE,
+        SPLIT_LAYOUT,
+        VALID_SPLIT_STYLES,
+        build_split_ffmpeg_filter_complex,
+        compute_split_geometry,
+        parse_camera_crop_x_overrides,
+        parse_camera_spec,
+        resolve_camera_center_x,
+    )
+    from scripts.modules.camera_framing import FRAMING_FILENAME, load_camera_framing
     from scripts.modules.time_utils import format_seconds, ensure_ffmpeg_in_path
 
 
@@ -276,6 +300,105 @@ def cut_segment_stream_copy(input_path, output_path, start_sec, end_sec):
     return output_path
 
 
+def probe_video_stream_spec(video_path):
+    """
+    Probe reference video resolution, frame rate, and audio parameters via ffprobe
+    so rendered split-screen segments match single-camera segments for clean concat.
+    """
+    spec = {
+        "width": 1920,
+        "height": 1080,
+        "fps": None,
+        "audio_sr": 48000,
+        "audio_channels": 2,
+    }
+    if not video_path or not os.path.isfile(video_path):
+        return spec
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,sample_rate,channels",
+            "-of", "json",
+            video_path,
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if res.returncode != 0 or not res.stdout.strip():
+            return spec
+        payload = json.loads(res.stdout)
+        for st in payload.get("streams") or []:
+            ctype = st.get("codec_type")
+            if ctype == "video":
+                if st.get("width") and st.get("height"):
+                    spec["width"] = int(st["width"])
+                    spec["height"] = int(st["height"])
+                fps_raw = st.get("avg_frame_rate") or st.get("r_frame_rate")
+                if fps_raw and fps_raw != "0/0":
+                    spec["fps"] = str(fps_raw)
+            elif ctype == "audio":
+                if st.get("sample_rate"):
+                    spec["audio_sr"] = int(st["sample_rate"])
+                if st.get("channels"):
+                    spec["audio_channels"] = int(st["channels"])
+    except Exception:
+        pass
+    return spec
+
+
+def cut_split_segment_reencode(left_path, right_path, output_path, start_sec, end_sec,
+                               geometry, audio_input_idx=0,
+                               fps=None, audio_sr=48000, audio_channels=2,
+                               encoder="h264_videotoolbox", video_bitrate="8000k",
+                               audio_bitrate="192k"):
+    """
+    Render a side-by-side split-screen segment from two synchronized camera masters
+    matching single-camera output resolution, fps, and audio stream parameters.
+    """
+    dur_sec = max(0.001, end_sec - start_sec)
+    fc = build_split_ffmpeg_filter_complex(geometry)
+    audio_map = f"{int(audio_input_idx)}:a?"
+
+    def _build_cmd(enc, use_hwaccel=True):
+        c = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+        if use_hwaccel and enc == "h264_videotoolbox":
+            c.extend(["-hwaccel", "videotoolbox"])
+        c.extend(["-ss", format_seconds(start_sec), "-t", format_seconds(dur_sec), "-i", left_path])
+        if use_hwaccel and enc == "h264_videotoolbox":
+            c.extend(["-hwaccel", "videotoolbox"])
+        c.extend(["-ss", format_seconds(start_sec), "-t", format_seconds(dur_sec), "-i", right_path])
+        c.extend([
+            "-filter_complex", fc,
+            "-map", "[vout]",
+            "-map", audio_map,
+            "-c:v", enc,
+            "-b:v", video_bitrate,
+            "-pix_fmt", "yuv420p",
+        ])
+        if fps:
+            c.extend(["-r", str(fps)])
+        c.extend([
+            "-c:a", "aac",
+            "-b:a", audio_bitrate,
+            "-ar", str(int(audio_sr)),
+            "-ac", str(int(audio_channels)),
+            "-shortest",
+            output_path,
+        ])
+        return c
+
+    cmd = _build_cmd(encoder, use_hwaccel=True)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0 and encoder == "h264_videotoolbox":
+        cmd = _build_cmd(encoder, use_hwaccel=False)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        if encoder != "libx264":
+            cmd = _build_cmd("libx264", use_hwaccel=False)
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Split-screen render failed: {res.stderr}")
+    return output_path
+
+
 def cut_segment_reencode(input_path, output_path, start_sec, end_sec,
                          encoder="h264_videotoolbox", video_bitrate="8000k", audio_bitrate="192k"):
     """
@@ -349,7 +472,11 @@ def render_edl_to_video(edl_path, output_path=None, media_dir=None, camera_map=N
                         re_encode=True, encoder="h264_videotoolbox",
                         video_bitrate="8000k", audio_bitrate="192k",
                         workers=4, keep_temp=False, temp_dir=None,
-                        strict_edl=False, lang="en"):
+                        strict_edl=False, lang="en",
+                        split_style=DEFAULT_SPLIT_STYLE,
+                        split_gap=DEFAULT_SPLIT_GAP_PX,
+                        framing_json=None,
+                        camera_crop_x=None):
     """
     Main pipeline to render an EDL CSV file into a final cut video.
     Default: Frame-accurate hardware-accelerated re-encoding with h264_videotoolbox.
@@ -388,6 +515,14 @@ def render_edl_to_video(edl_path, output_path=None, media_dir=None, camera_map=N
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
+    # Load camera_framing.json & optional manual crop-x overrides for SPLIT shots
+    framing_data = {}
+    if framing_json:
+        framing_data = load_camera_framing(framing_json)
+    else:
+        framing_data = load_camera_framing(media_dir) or load_camera_framing(edl_dir)
+    crop_x_overrides = parse_camera_crop_x_overrides(camera_crop_x)
+
     custom_temp = temp_dir is not None
     work_temp_dir = temp_dir or tempfile.mkdtemp(prefix="edl_render_")
     os.makedirs(work_temp_dir, exist_ok=True)
@@ -399,8 +534,19 @@ def render_edl_to_video(edl_path, output_path=None, media_dir=None, camera_map=N
     print(f"  • Output Target: {output_path}")
     print(f"  • Media Dir    : {media_dir}")
     print(f"  • Cutting Mode : {'Frame-Accurate Re-encode (' + encoder + ')' if re_encode else 'Lossless Stream Copy (-c copy)'}")
+    print(f"  • Split Mode   : style={split_style}, gap={split_gap}px")
+    if framing_data.get("cameras"):
+        print(f"  • Framing Meta : Loaded ({len(framing_data['cameras'])} cameras from {FRAMING_FILENAME})")
     print(f"  • Concurrency  : {workers} workers")
     print("-" * 78)
+
+    # Probe reference video geometry from CAM1 (or first resolved camera) for seamless concat
+    ref_spec = {"width": 1920, "height": 1080, "fps": None, "audio_sr": 48000, "audio_channels": 2}
+    try:
+        ref_cam_file = resolve_media_file("CAM1", media_dir=media_dir, camera_map=cam_mapping)
+        ref_spec = probe_video_stream_spec(ref_cam_file)
+    except FileNotFoundError:
+        pass
 
     resolved_tasks = []
     total_duration = 0.0
@@ -419,21 +565,61 @@ def render_edl_to_video(edl_path, output_path=None, media_dir=None, camera_map=N
         else:
             seg_dur = 0.0
 
-        src_file = resolve_media_file(cam_id, media_dir=media_dir, camera_map=cam_mapping)
         seg_out = os.path.join(work_temp_dir, f"seg_{idx:04d}.mp4")
+        spec = parse_camera_spec(cam_id)
 
-        resolved_tasks.append({
-            "index": idx,
-            "src": src_file,
-            "output": seg_out,
-            "start": start_s,
-            "end": end_s,
-            "camera": cam_id,
-            "src_basename": os.path.basename(src_file),
-            "rule": rule,
-            "reason": reason,
-            "dur": seg_dur
-        })
+        if spec.layout == SPLIT_LAYOUT and spec.is_valid_syntax and len(spec.cameras) == 2:
+            left_cam, right_cam = spec.cameras
+            left_file = resolve_media_file(left_cam, media_dir=media_dir, camera_map=cam_mapping)
+            right_file = resolve_media_file(right_cam, media_dir=media_dir, camera_map=cam_mapping)
+            if ref_spec["fps"] is None:
+                ref_spec = probe_video_stream_spec(left_file)
+
+            cx_l = resolve_camera_center_x(left_cam, framing_data, crop_x_overrides)
+            cx_r = resolve_camera_center_x(right_cam, framing_data, crop_x_overrides)
+            geom = compute_split_geometry(
+                cx_left=cx_l,
+                cx_right=cx_r,
+                canvas_width=ref_spec["width"],
+                canvas_height=ref_spec["height"],
+                style=split_style,
+                gap_px=split_gap,
+            )
+            # Prefer CAM1 master audio if present in the split to stay consistent with Stage 3A
+            audio_input_idx = 1 if right_cam.strip().upper() == "CAM1" else 0
+
+            resolved_tasks.append({
+                "index": idx,
+                "is_split": True,
+                "left_src": left_file,
+                "right_src": right_file,
+                "geometry": geom,
+                "audio_input_idx": audio_input_idx,
+                "output": seg_out,
+                "start": start_s,
+                "end": end_s,
+                "camera": cam_id,
+                "rule": rule,
+                "reason": reason,
+                "dur": seg_dur,
+            })
+        else:
+            src_file = resolve_media_file(cam_id, media_dir=media_dir, camera_map=cam_mapping)
+            if ref_spec["fps"] is None:
+                ref_spec = probe_video_stream_spec(src_file)
+            resolved_tasks.append({
+                "index": idx,
+                "is_split": False,
+                "src": src_file,
+                "output": seg_out,
+                "start": start_s,
+                "end": end_s,
+                "camera": cam_id,
+                "src_basename": os.path.basename(src_file),
+                "rule": rule,
+                "reason": reason,
+                "dur": seg_dur,
+            })
 
     print(f"  ℹ️  Estimated Total Output Duration: {format_seconds(total_duration)} ({total_duration:.2f}s)\n")
 
@@ -446,25 +632,40 @@ def render_edl_to_video(edl_path, output_path=None, media_dir=None, camera_map=N
     def _process_single_segment(task):
         t_start = time.time()
         idx = task["index"]
-        src = task["src"]
         dst = task["output"]
         s = task["start"]
         e = task["end"]
         cam = task["camera"]
         rule_desc = f" ({task['rule']})" if task.get("rule") else ""
 
-        if re_encode:
+        if task.get("is_split"):
+            cut_split_segment_reencode(
+                task["left_src"],
+                task["right_src"],
+                dst,
+                s,
+                e,
+                geometry=task["geometry"],
+                audio_input_idx=task["audio_input_idx"],
+                fps=ref_spec.get("fps"),
+                audio_sr=ref_spec.get("audio_sr", 48000),
+                audio_channels=ref_spec.get("audio_channels", 2),
+                encoder=encoder,
+                video_bitrate=video_bitrate,
+                audio_bitrate=audio_bitrate,
+            )
+        elif re_encode:
             cut_segment_reencode(
-                src, dst, s, e, encoder=encoder,
+                task["src"], dst, s, e, encoder=encoder,
                 video_bitrate=video_bitrate, audio_bitrate=audio_bitrate
             )
         else:
             try:
-                cut_segment_stream_copy(src, dst, s, e)
+                cut_segment_stream_copy(task["src"], dst, s, e)
             except Exception as stream_err:
                 print(f"    [Fallback] Segment #{idx} stream-copy failed ({stream_err}), falling back to re-encode...", flush=True)
                 cut_segment_reencode(
-                    src, dst, s, e, encoder=encoder,
+                    task["src"], dst, s, e, encoder=encoder,
                     video_bitrate=video_bitrate, audio_bitrate=audio_bitrate
                 )
 
@@ -529,6 +730,14 @@ def main():
                         help="EDL 驗證出現 ERROR 時中斷執行（預設僅警告並繼續）")
     parser.add_argument("--lang", default="en",
                         help="Language for the EDL validation report (default: en)")
+    parser.add_argument("--split-style", choices=list(VALID_SPLIT_STYLES), default=DEFAULT_SPLIT_STYLE,
+                        help="Split-screen framing style: 'crop' (50/50 full-height subject-centered crop, default) or 'fit' (16:9 side-by-side dual box)")
+    parser.add_argument("--split-gap", type=int, default=DEFAULT_SPLIT_GAP_PX,
+                        help="Center divider width in pixels for split-screen shots (default: 4, set 0 for seamless)")
+    parser.add_argument("--framing-json", default=None,
+                        help="Optional path to camera_framing.json (auto-discovered in media/EDL directory by default)")
+    parser.add_argument("--camera-crop-x", default=None,
+                        help="Manual normalized horizontal subject center overrides, e.g. 'CAM1=0.35,CAM2=0.65'")
 
     args = parser.parse_args()
 
@@ -546,7 +755,11 @@ def main():
             keep_temp=args.keep_temp,
             temp_dir=args.temp_dir,
             strict_edl=args.strict_edl,
-            lang=args.lang
+            lang=args.lang,
+            split_style=args.split_style,
+            split_gap=args.split_gap,
+            framing_json=args.framing_json,
+            camera_crop_x=args.camera_crop_x,
         )
     except Exception as e:
         print(f"\n[Error] EDL rendering failed: {e}", file=sys.stderr)

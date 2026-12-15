@@ -64,15 +64,15 @@ multicam-video-preprocessing/
 │       ├── SKILL.md                                      # Antigravity skill manifest and 3-stage gated runbook
 │       ├── scripts/                                      # Canonical execution scripts & modules (SSOT)
 │       │   ├── multicam_pipeline.py                      # Stage 1: MFCC sync, -14 LUFS norm, synced masters, grid merge
-│       │   ├── generate_edl.py                           # Stage 2: Vertex AI Gemini 4 Hydrogen EDL generation & smart segmentation
-│       │   ├── export_fcp7_xml.py                        # Stage 3A: FCP7 XML timeline export (Primary)
-│       │   ├── edl_to_video.py                           # Stage 3B: Single-pass hardware video rendering (Secondary)
-│       │   └── modules/                                  # Acoustic, video, segmenter, validator, and GCP/Vertex AI modules
+│       │   ├── generate_edl.py                           # Stage 2: Framing calibration, Vertex AI Gemini 4 Hydrogen EDL & smart segmentation
+│       │   ├── export_fcp7_xml.py                        # Stage 3A: FCP7 XML timeline export with native V1+V2 split-screen filters (Primary)
+│       │   ├── edl_to_video.py                           # Stage 3B: Hardware video rendering with on-demand split-screen (Secondary)
+│       │   └── modules/                                  # Acoustic, video, framing, split layout, segmenter, validator, and GCP/Vertex AI modules
 │       └── assets/                                       # Canonical prompt templates (SSOT)
-│           └── edl_interview_template.md                 # Gemini multimodal interview rough-cut rules
+│           └── edl_interview_template.md                 # Gemini multimodal interview rough-cut & dual-speaker split rules
 ├── setup.sh                                              # Native gcloud setup script (GCS, Lifecycle, IAM, .env)
 ├── .env.example                                          # Vertex AI (ADC) and GCS configuration template
-└── tests/                                                # Offline unit test suite (54 tests)
+└── tests/                                                # Offline unit test suite (69 tests)
 ```
 
 ---
@@ -219,22 +219,26 @@ Interact with the Agent in Antigravity using two methods:
    - Processes videos up to 40 minutes (`2400s`) in one pass.
    - For videos longer than 40 minutes, `generate_edl.py` detects natural speech pauses (`ffmpeg silencedetect` and RMS energy minimum) and slices temporary chunks into `<output_dir>/_edl_chunks/`.
    - Runs parallel Vertex AI inference via `gs://<bucket>/raw/edl_chunks/`, stitches shifted timestamps into `edl_full.csv`, and deletes all temporary local and GCS chunks in `finally` blocks.
-4. **8-Check Deterministic EDL Semantic Validation**:
-   - Validates `E_NO_ROWS`, `E_PARSE_TIME`, `E_NEGATIVE_DURATION`, `E_NON_MONOTONIC`, `E_OVERLAP`, `E_EMPTY_CAMERA`, `W_UNKNOWN_CAMERA`, and `W_GAP`.
+4. **Dual-Speaker Split-Screen & Automatic Subject/Eyeline Calibration (`SPLIT:LEFT+RIGHT`)**:
+   - Samples high-resolution keyframes and calls Vertex AI Gemini structured JSON (zero extra local CV packages) to write `camera_framing.json` (`subject_center_x`, `facing_direction`, `shot_type`).
+   - In the interview template, sustained simultaneous speech (`>= 2.5s`) or rapid back-and-forth banter selects a physical two-shot camera if present, or outputs `SPLIT:LEFT+RIGHT` otherwise (still filtering 1–2s brief interjections). Opposite-facing cameras are deterministically ordered face-to-face (`-> | <-`) without ever mirroring same-direction panelists.
+5. **8-Check Deterministic EDL Semantic Validation**:
+   - Validates `E_NO_ROWS`, `E_PARSE_TIME`, `E_NEGATIVE_DURATION`, `E_NON_MONOTONIC`, `E_OVERLAP`, `E_EMPTY_CAMERA`, `W_UNKNOWN_CAMERA`, and `W_GAP` across both single cameras and `SPLIT:LEFT+RIGHT` composites.
    - Writes `edl_full.csv` and `edl_full_report.md` to disk for review.
 
 ---
 
 ### Stage 3A: Export FCP7 XML Timeline
 
-1. **Direct Synced Master Linking**: References `CAM1_synced.mp4`..`CAMn_synced.mp4` with 1:1 timecode mapping (`start == in`, `end == out`).
-2. **NTSC Fractional FPS & Drop-Frame Support**: Supports `23.976`, `24`, `25`, `29.97`, `30`, `50`, `59.94`, and `60` fps, plus Drop-Frame (`DF`) timecode.
+1. **Direct Synced Master Linking**: References `CAM1_synced.mp4`..`CAMn_synced.mp4` with 1:1 timecode mapping (`start == in`, `end == out`), or original raw footage via `--use-raw-media`.
+2. **Native Dual-Track Split-Screen (`V1 + V2`)**: Emits standard FCP7 XML v4 `Basic Motion` and `Crop` filters (DaVinci Resolve primary, Premiere Pro compatible) aligned to `camera_framing.json` (`--split-style crop|fit`, `--split-gap 4`, `--camera-crop-x`). Single-camera EDLs remain single-track `V1`.
+3. **NTSC Fractional FPS & Drop-Frame Support**: Supports `23.976`, `24`, `25`, `29.97`, `30`, `50`, `59.94`, and `60` fps, plus Drop-Frame (`DF`) timecode.
 
 ---
 
 ### Stage 3B: Single-Pass Video Rendering
 
-Renders `final_cut_full.mp4` directly from the synchronized camera masters in one hardware-accelerated pass upon user request.
+Renders `final_cut_full.mp4` directly from the synchronized camera masters in one hardware-accelerated pass upon user request, composing `SPLIT:LEFT+RIGHT` intervals on demand with the exact same subject-centered crop and center divider geometry (`--split-style`, `--split-gap`, `--camera-crop-x`) as Stage 3A.
 
 ---
 

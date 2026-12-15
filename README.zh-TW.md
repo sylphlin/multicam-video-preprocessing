@@ -64,15 +64,15 @@ multicam-video-preprocessing/
 │       ├── SKILL.md                                      # 技能規範與三階段自動化執行手冊
 │       ├── scripts/                                      # 核心執行腳本與模組實體目錄 (SSOT)
 │       │   ├── multicam_pipeline.py                      # Stage 1: MFCC 同步、-14 LUFS 響度標準化、同步母帶、網格合成
-│       │   ├── generate_edl.py                           # Stage 2: Vertex AI Gemini 4 Hydrogen 多模態粗剪與智慧靜音分段
-│       │   ├── export_fcp7_xml.py                        # Stage 3A: FCP7 XML 時間軸匯出（主要路徑）
-│       │   ├── edl_to_video.py                           # Stage 3B: 單次硬體加速影片渲染（次要路徑）
-│       │   └── modules/                                  # 聲學、視訊、靜音分段、驗證器與 GCP/Vertex AI 模組
+│       │   ├── generate_edl.py                           # Stage 2: 人物構圖校準、Vertex AI Gemini 4 Hydrogen 多模態粗剪與智慧靜音分段
+│       │   ├── export_fcp7_xml.py                        # Stage 3A: FCP7 XML 時間軸匯出，支援原生 V1+V2 分割畫面（主要路徑）
+│       │   ├── edl_to_video.py                           # Stage 3B: 硬體加速影片渲染與按需分割合成（次要路徑）
+│       │   └── modules/                                  # 聲學、視訊、人物定位、複合排版、靜音分段、驗證器與 GCP/Vertex AI 模組
 │       └── assets/                                       # 提示詞規範實體目錄 (SSOT)
-│           └── edl_interview_template.md                 # Gemini 多模態訪談粗剪規則
+│           └── edl_interview_template.md                 # Gemini 多模態訪談粗剪與雙人分割規則
 ├── setup.sh                                              # 原生 gcloud 雲端環境一鍵配置腳本
 ├── .env.example                                          # Vertex AI (ADC) 與 GCS 環境變數範本
-└── tests/                                                # 離線單元測試套件 (54 項測試)
+└── tests/                                                # 離線單元測試套件 (69 項測試)
 ```
 
 ---
@@ -203,11 +203,14 @@ flowchart TD
    - 40 分鐘（`2400s`）以內的影片以單次推論完成。
    - 超過 40 分鐘的影片由 `generate_edl.py` 透過 `ffmpeg silencedetect` 與 RMS 能量波谷偵測自然語音停頓點，無損切分至 `<output_dir>/_edl_chunks/`。
    - 系統將分段平行上傳至 `gs://<bucket>/raw/edl_chunks/` 執行推論，平移時間碼並縫合為單一 `edl_full.csv`，最後於 `finally` 區塊刪除本機與 GCS 暫存分段。
-4. **8 項確定性 EDL 語意驗證**：驗證 `E_NO_ROWS`、`E_PARSE_TIME`、`E_NEGATIVE_DURATION`、`E_NON_MONOTONIC`、`E_OVERLAP`、`E_EMPTY_CAMERA`、`W_UNKNOWN_CAMERA` 與 `W_GAP`，並輸出 `edl_full.csv` 與 `edl_full_report.md`。
+4. **雙人左右分割與自動人物構圖/視線校準 (`SPLIT:LEFT+RIGHT`)**：
+   - 透過高解析關鍵影格與既有 Vertex AI Gemini 結構化 JSON（零新增本機 CV 套件），自動產出 `camera_framing.json`（記錄每支機位的 `subject_center_x`、`facing_direction` 與 `shot_type`）。
+   - 訪談樣板遇到雙人實質重疊發話（`>= 2.5s`）或高頻密集來回交鋒時，若現場有涵蓋該兩人的實體雙人全景則優先切實體全景，否則輸出 `SPLIT:LEFT+RIGHT`（仍過濾 1 至 2 秒簡短附和）。朝向相反時由程式確保面對面排列（`→ | ←`），同向或正面則不翻轉畫面。
+5. **8 項確定性 EDL 語意驗證**：驗證 `E_NO_ROWS`、`E_PARSE_TIME`、`E_NEGATIVE_DURATION`、`E_NON_MONOTONIC`、`E_OVERLAP`、`E_EMPTY_CAMERA`、`W_UNKNOWN_CAMERA` 與 `W_GAP`（同時支援單機位與 `SPLIT:LEFT+RIGHT` 複合語法），並輸出 `edl_full.csv` 與 `edl_full_report.md`。
 
 ### Stage 3A & 3B：匯出 FCP7 XML 時間軸與硬體加速渲染
-- **Stage 3A（主要路徑）**：直接連結同步母帶並建立 1:1 時間碼對應（`start == in`, `end == out`），支援 NTSC 分數影格率（`23.976`, `29.97`, `59.94`）與掉格時間碼（Drop-Frame）。
-- **Stage 3B（次要路徑）**：依需求由同步母帶執行單次硬體加速渲染，輸出 `final_cut_full.mp4`。
+- **Stage 3A（主要路徑）**：直接連結同步母帶（或透過 `--use-raw-media` 連結原始檔）並建立 1:1 時間碼對應（`start == in`, `end == out`），支援 NTSC 分數影格率（`23.976`, `29.97`, `59.94`）與掉格時間碼（Drop-Frame）。遇 `SPLIT:LEFT+RIGHT` 時輸出原生雙軌 `V1 + V2` 搭配 FCP7 XML v4 `Basic Motion` + `Crop` 濾鏡（以 DaVinci Resolve 為主基準並相容 Premiere Pro），依人物中心點 `cx` 自動裁切並支援 `--split-style crop|fit`、`--split-gap 4`、`--camera-crop-x`。
+- **Stage 3B（次要路徑）**：依需求由同步母帶執行硬體加速渲染輸出 `final_cut_full.mp4`，並對 `SPLIT:LEFT+RIGHT` 區間按需以 FFmpeg 套用與 Stage 3A 一致的構圖與分隔線幾何進行合成串接。
 
 ---
 

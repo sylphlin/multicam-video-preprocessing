@@ -12,6 +12,26 @@ import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 import unicodedata
 
+try:
+    from .edl_layout import (
+        SUPPORTED_COMPOSITE_LAYOUTS,
+        is_canonical_camera_name,
+        parse_camera_spec,
+    )
+except ImportError:
+    try:
+        from modules.edl_layout import (
+            SUPPORTED_COMPOSITE_LAYOUTS,
+            is_canonical_camera_name,
+            parse_camera_spec,
+        )
+    except ImportError:
+        from scripts.modules.edl_layout import (
+            SUPPORTED_COMPOSITE_LAYOUTS,
+            is_canonical_camera_name,
+            parse_camera_spec,
+        )
+
 SEVERITY_ERROR = "ERROR"
 SEVERITY_WARN = "WARN"
 
@@ -106,8 +126,14 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "no_rows_header_only": "EDL 僅包含標題列，無任何鏡頭資料列",
         "file_not_found": "EDL 檔案不存在: {path}",
         "empty_camera": "第 {idx} 列相機 (camera) 欄位為空",
+        "composite_empty_sub_camera": "第 {idx} 列複合機位 '{cam}' 包含空白子機位",
+        "composite_unsupported_layout": "第 {idx} 列複合機位 '{cam}' 使用不支援的排版前綴 '{layout}'（支援：{supported}）",
+        "composite_invalid_count": "第 {idx} 列複合機位 '{cam}' 的機位數量不正確（{layout} 需要 {min_c} 至 {max_c} 支機位）",
+        "composite_duplicate_camera": "第 {idx} 列複合機位 '{cam}' 重複指定相同機位",
         "unknown_camera_list": "第 {idx} 列相機 '{cam}' 不在已知相機列表 ({known})",
         "unknown_camera_regex": "第 {idx} 列相機 '{cam}' 不符合預設相機命名格式 (^CAM\\d+$)",
+        "unknown_sub_camera_list": "第 {idx} 列複合機位 '{cam}' 中的子機位 '{sub_cam}' 不在已知相機列表 ({known})",
+        "unknown_sub_camera_regex": "第 {idx} 列複合機位 '{cam}' 中的子機位 '{sub_cam}' 不符合預設相機命名格式 (^CAM\\d+$)",
         "time_empty": "第 {idx} 列時間碼為空或缺失 (start='{start}', end='{end}')",
         "time_unparseable": "第 {idx} 列時間碼無法解析 (start='{start}', end='{end}'): {err}",
         "negative_duration": "第 {idx} 列鏡頭長度非正值 (start={start:.3f}, end={end:.3f}, duration={duration:.3f}s <= 0)",
@@ -135,8 +161,14 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "no_rows_header_only": "EDL contains only header row, no shot cut rows",
         "file_not_found": "EDL file not found: {path}",
         "empty_camera": "Row {idx}: camera field is empty",
+        "composite_empty_sub_camera": "Row {idx}: composite camera '{cam}' contains an empty sub-camera",
+        "composite_unsupported_layout": "Row {idx}: composite camera '{cam}' uses unsupported layout '{layout}' (supported: {supported})",
+        "composite_invalid_count": "Row {idx}: composite camera '{cam}' has invalid camera count ({layout} requires {min_c}-{max_c} cameras)",
+        "composite_duplicate_camera": "Row {idx}: composite camera '{cam}' references the same camera twice",
         "unknown_camera_list": "Row {idx}: camera '{cam}' is not in known camera list ({known})",
         "unknown_camera_regex": "Row {idx}: camera '{cam}' does not match default camera naming format (^CAM\\d+$)",
+        "unknown_sub_camera_list": "Row {idx}: sub-camera '{sub_cam}' in composite '{cam}' is not in known camera list ({known})",
+        "unknown_sub_camera_regex": "Row {idx}: sub-camera '{sub_cam}' in composite '{cam}' does not match default camera naming format (^CAM\\d+$)",
         "time_empty": "Row {idx}: timecode is empty or missing (start='{start}', end='{end}')",
         "time_unparseable": "Row {idx}: unable to parse timecode (start='{start}', end='{end}'): {err}",
         "negative_duration": "Row {idx}: shot duration is non-positive (start={start:.3f}, end={end:.3f}, duration={duration:.3f}s <= 0)",
@@ -322,24 +354,105 @@ def validate_edl_rows(
             ))
         else:
             cameras_used[cam_clean] = cameras_used.get(cam_clean, 0) + 1
-            if known_cameras is not None:
-                known_set = set(k.strip() for k in known_cameras)
-                known_set_upper = set(k.strip().upper() for k in known_cameras)
-                if cam_clean not in known_set and cam_clean.upper() not in known_set_upper:
+            spec = parse_camera_spec(cam_clean)
+            if spec.is_composite:
+                if spec.error == "empty_sub_camera":
+                    issues.append(EDLIssue(
+                        severity=SEVERITY_ERROR,
+                        code="E_EMPTY_CAMERA",
+                        row=idx,
+                        message=_t(norm_lang, "composite_empty_sub_camera", idx=idx, cam=cam_clean)
+                    ))
+                elif spec.error == "unsupported_layout":
+                    supported_str = ", ".join(sorted(SUPPORTED_COMPOSITE_LAYOUTS.keys()))
                     issues.append(EDLIssue(
                         severity=SEVERITY_WARN,
                         code="W_UNKNOWN_CAMERA",
                         row=idx,
-                        message=_t(norm_lang, "unknown_camera_list", idx=idx, cam=cam_clean, known=known_display)
+                        message=_t(
+                            norm_lang,
+                            "composite_unsupported_layout",
+                            idx=idx,
+                            cam=cam_clean,
+                            layout=spec.layout,
+                            supported=supported_str,
+                        )
                     ))
+                elif spec.error == "invalid_camera_count":
+                    limits = SUPPORTED_COMPOSITE_LAYOUTS[spec.layout]
+                    issues.append(EDLIssue(
+                        severity=SEVERITY_WARN,
+                        code="W_UNKNOWN_CAMERA",
+                        row=idx,
+                        message=_t(
+                            norm_lang,
+                            "composite_invalid_count",
+                            idx=idx,
+                            cam=cam_clean,
+                            layout=spec.layout,
+                            min_c=limits["min_cams"],
+                            max_c=limits["max_cams"],
+                        )
+                    ))
+                elif spec.has_duplicate_cameras:
+                    issues.append(EDLIssue(
+                        severity=SEVERITY_WARN,
+                        code="W_UNKNOWN_CAMERA",
+                        row=idx,
+                        message=_t(norm_lang, "composite_duplicate_camera", idx=idx, cam=cam_clean)
+                    ))
+                else:
+                    known_set = set(k.strip() for k in known_cameras) if known_cameras is not None else None
+                    known_set_upper = set(k.strip().upper() for k in known_cameras) if known_cameras is not None else None
+                    for sub_cam in spec.cameras:
+                        if known_set is not None:
+                            if sub_cam not in known_set and sub_cam.upper() not in known_set_upper:
+                                issues.append(EDLIssue(
+                                    severity=SEVERITY_WARN,
+                                    code="W_UNKNOWN_CAMERA",
+                                    row=idx,
+                                    message=_t(
+                                        norm_lang,
+                                        "unknown_sub_camera_list",
+                                        idx=idx,
+                                        cam=cam_clean,
+                                        sub_cam=sub_cam,
+                                        known=known_display,
+                                    )
+                                ))
+                        else:
+                            if not is_canonical_camera_name(sub_cam):
+                                issues.append(EDLIssue(
+                                    severity=SEVERITY_WARN,
+                                    code="W_UNKNOWN_CAMERA",
+                                    row=idx,
+                                    message=_t(
+                                        norm_lang,
+                                        "unknown_sub_camera_regex",
+                                        idx=idx,
+                                        cam=cam_clean,
+                                        sub_cam=sub_cam,
+                                    )
+                                ))
             else:
-                if not re.match(r"^CAM\d+$", cam_clean, re.IGNORECASE):
-                    issues.append(EDLIssue(
-                        severity=SEVERITY_WARN,
-                        code="W_UNKNOWN_CAMERA",
-                        row=idx,
-                        message=_t(norm_lang, "unknown_camera_regex", idx=idx, cam=cam_clean)
-                    ))
+                if known_cameras is not None:
+                    known_set = set(k.strip() for k in known_cameras)
+                    known_set_upper = set(k.strip().upper() for k in known_cameras)
+                    if cam_clean not in known_set and cam_clean.upper() not in known_set_upper:
+                        issues.append(EDLIssue(
+                            severity=SEVERITY_WARN,
+                            code="W_UNKNOWN_CAMERA",
+                            row=idx,
+                            message=_t(norm_lang, "unknown_camera_list", idx=idx, cam=cam_clean, known=known_display)
+                        ))
+                else:
+                    if not is_canonical_camera_name(cam_clean):
+                        issues.append(EDLIssue(
+                            severity=SEVERITY_WARN,
+                            code="W_UNKNOWN_CAMERA",
+                            row=idx,
+                            message=_t(norm_lang, "unknown_camera_regex", idx=idx, cam=cam_clean)
+                        ))
 
         # 2. Time parsing validation
         start_raw = row[start_col] if start_col != -1 and start_col < len(row) else ""

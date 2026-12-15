@@ -14,9 +14,9 @@ This file defines the authoritative rules for AI Coding Agents working in this r
 2. **Mandatory 3-Stage Gated Workflow**:
    - Follow the 3-Stage Gated Runbook defined in `skills/multicam-video-preprocessing/SKILL.md`:
      - **Stage 1**: `skills/multicam-video-preprocessing/scripts/multicam_pipeline.py --normalize --merge` (MFCC `<0.125ms` sync + EBU R128 `-14 LUFS` + synced masters + `multicam_merged_full.mp4` at `10 fps`, `1.2 Mbps`, `-g 10`).
-     - **Stage 2**: `skills/multicam-video-preprocessing/scripts/generate_edl.py` (Vertex AI Gemini 4 Hydrogen Standard Multimodal `MEDIA_RESOLUTION_LOW` + dynamic `thinking_level`, automatic silence-aware 30-40 min smart segmentation with `finally` cleanup + 8-check deterministic EDL semantic validation).
-     - **Stage 3A (Primary 90%)**: `skills/multicam-video-preprocessing/scripts/export_fcp7_xml.py` (`final_cut_full.xml` for DaVinci Resolve / Premiere Pro / Final Cut Pro).
-     - **Stage 3B (Secondary 10%)**: `skills/multicam-video-preprocessing/scripts/edl_to_video.py` (`final_cut_full.mp4` single-pass hardware render).
+     - **Stage 2**: `skills/multicam-video-preprocessing/scripts/generate_edl.py` (Automatic keyframe subject framing & eyeline calibration `camera_framing.json` + Vertex AI Gemini 4 Hydrogen Standard Multimodal `MEDIA_RESOLUTION_LOW` + dynamic `thinking_level`, automatic silence-aware 30-40 min smart segmentation with `finally` cleanup + face-to-face eyeline normalization + 8-check deterministic EDL semantic validation supporting single and `SPLIT:LEFT+RIGHT` composite shots).
+     - **Stage 3A (Primary 90%)**: `skills/multicam-video-preprocessing/scripts/export_fcp7_xml.py` (`final_cut_full.xml` for DaVinci Resolve / Premiere Pro / Final Cut Pro, with native V1+V2 `Basic Motion` + `Crop` filters for `SPLIT:LEFT+RIGHT` shots).
+     - **Stage 3B (Secondary 10%)**: `skills/multicam-video-preprocessing/scripts/edl_to_video.py` (`final_cut_full.mp4` single-pass hardware render with on-demand FFmpeg split-screen composition matching `camera_framing.json`).
 3. **Fail-Fast & Exit Gate Verification**:
    - If any script exits with a non-zero status (e.g., missing ADC credentials, 403/401 GCS/Vertex AI permission error, or `--strict-edl` validation failure), stop immediately, report the exact error, and instruct the user to run `./setup.sh --project YOUR_PROJECT_ID` or `gcloud auth application-default login`.
    - Never declare completion until all required stage output files exist on disk and are non-empty (`> 0 bytes`).
@@ -49,8 +49,8 @@ When modifying code, prompts, infrastructure scripts, or documentation in this r
   ```bash
   python3 -m unittest discover -s tests -v
   ```
-- **Validator Invariants**:
-  - Any modification to EDL generation or parsing must preserve all 8 structural checks (`6 ERROR + 2 WARN`) in `skills/multicam-video-preprocessing/scripts/modules/edl_validator.py` and ensure `generate_edl.py` writes CSV/Markdown outputs to disk *before* exiting on `--strict-edl`.
+- **Validator & Composite Layout Invariants**:
+  - Any modification to EDL generation or parsing must preserve all 8 structural checks (`6 ERROR + 2 WARN`) in `skills/multicam-video-preprocessing/scripts/modules/edl_validator.py`, keep comma-free composite notation (`SPLIT:LEFT+RIGHT`) parsed via `skills/multicam-video-preprocessing/scripts/modules/edl_layout.py`, ensure Stage 3A XML and Stage 3B FFmpeg share `compute_split_geometry`, never horizontally mirror same-direction panelists, and ensure `generate_edl.py` writes CSV/Markdown outputs to disk *before* exiting on `--strict-edl`.
 
 ### 4. Antigravity Plugin Architecture, 5-Language Parity, & Commit Policy
 - **Plugin Structure**: Keep `plugin.json`, `rules/AGENTS.md`, `.agents/rules/DEVELOPMENT.md`, and `skills/multicam-video-preprocessing/SKILL.md` synchronized at all times.

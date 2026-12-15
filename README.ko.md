@@ -194,7 +194,7 @@ Antigravity에서는 다음 두 가지 방식으로 실행합니다:
 3. **프레임 정확도 동기화 마스터 출력 (`CAM*_synced.mp4`)**: 하드웨어 가속(`h264_videotoolbox` 또는 `libx264`, `20 Mbps`)으로 재인코딩하여 키프레임 드리프트를 방지합니다.
 4. **전체 경량 그리드 합성 (`multicam_merged_full.mp4`)**: 2~6대 동기화 카메라를 단일 라벨 캔버스($\le 1920 \times 1080$, 셀당 $\ge 640 \times 480$)로 `10 fps`, `1.2 Mbps`, 1초 GOP 조건으로 합성합니다.
 
-### Stage 2: Gemini 4 Hydrogen 멀티모달 러프컷 및 무음 감지 스마트 분할
+### Stage 2: Gemini 4 Hydrogen 멀티모달 러프컷, 분할 화면 및 무음 감지 스마트 분할
 1. **프리롤 및 카운트다운 제거**: 슬레이트, 마이크 테스트 및 카운트다운(`5, 4, 3, 2, 1`)을 제거하고 `[Global_Start_Time, Global_Start_Time + 2.0s]` 구간을 검증하며 `Global_End_Time` 이후 잡담을 트리밍합니다.
 2. **Gemini 4 Hydrogen 표준 멀티모달 추론**:
    - 기본 모델 `gemini-4-hydrogen`(**Vertex AI Gemini 4 Hydrogen**)을 사용하며, 통합 `1M` 토큰 컨텍스트 윈도우와 사고 및 출력 토큰 통합 `65,536` `max_output_tokens` 상한을 적용합니다.
@@ -203,11 +203,14 @@ Antigravity에서는 다음 두 가지 방식으로 실행합니다:
    - 40분(`2400s`) 이하 영상은 단일 패스로 처리합니다.
    - 40분을 초과하는 영상은 `generate_edl.py`가 `ffmpeg silencedetect` 및 RMS 에너지 최솟값으로 자연 발화 휴지점을 감지하여 `<output_dir>/_edl_chunks/`에 무손실 분할합니다.
    - `gs://<bucket>/raw/edl_chunks/`를 통해 병렬 Vertex AI 추론을 실행하고 타임스탬프를 시프트하여 `edl_full.csv`로 병합한 뒤, `finally` 블록에서 로컬 및 GCS 임시 청크를 삭제합니다.
-4. **8개 항목 결정론적 EDL 의미 검증**: `E_NO_ROWS`, `E_PARSE_TIME`, `E_NEGATIVE_DURATION`, `E_NON_MONOTONIC`, `E_OVERLAP`, `E_EMPTY_CAMERA`, `W_UNKNOWN_CAMERA`, `W_GAP`을 검증하고 `edl_full.csv` 및 `edl_full_report.md`를 생성합니다.
+4. **2분할 화면 및 자동 인물 프레이밍·시선 보정 (`SPLIT:LEFT+RIGHT`)**:
+   - 고해상도 키프레임으로 Vertex AI Gemini 구조화 JSON 분석을 수행하여 각 카메라의 수평 중심 `subject_center_x`, 시선 방향 및 샷 유형을 `camera_framing.json`에 저장합니다(추가 로컬 CV 패키지 불필요).
+   - 인터뷰 템플릿에서 동시 발화(`>= 2.5s`)나 빠른 티키타카 대화 시 물리적 투샷 카메라를 우선 선택하고, 없을 경우 `SPLIT:LEFT+RIGHT`를 출력하여 반대 방향 시선이 서로 마주 보도록 자동 정렬합니다(동일 방향 패널은 반전하지 않음).
+5. **8개 항목 결정론적 EDL 의미 검증**: 단일 카메라와 `SPLIT:` 복합 표기를 포함한 `E_NO_ROWS`, `E_PARSE_TIME`, `E_NEGATIVE_DURATION`, `E_NON_MONOTONIC`, `E_OVERLAP`, `E_EMPTY_CAMERA`, `W_UNKNOWN_CAMERA`, `W_GAP`을 검증하고 `edl_full.csv` 및 `edl_full_report.md`를 생성합니다.
 
 ### Stage 3A & 3B: FCP7 XML 타임라인 내보내기 및 하드웨어 비디오 렌더링
-- **Stage 3A (기본 경로)**: 동기화 마스터를 1:1 타임코드(`start == in`, `end == out`)로 연결하며, NTSC 소수점 프레임 레이트(`23.976`, `29.97`, `59.94`) 및 드롭 프레임(Drop-Frame)을 지원하는 `final_cut_full.xml`을 내보냅니다.
-- **Stage 3B (보조 경로)**: 요청 시 동기화 마스터에서 단일 패스 하드웨어 가속 렌더링을 수행하여 `final_cut_full.mp4`를 출력합니다.
+- **Stage 3A (기본 경로)**: 동기화 마스터를 1:1 타임코드(`start == in`, `end == out`)로 연결하며, NTSC 소수점 프레임 레이트(`23.976`, `29.97`, `59.94`) 및 드롭 프레임(Drop-Frame)을 지원하는 `final_cut_full.xml`을 내보냅니다. `SPLIT:` 구간은 DaVinci Resolve 및 Premiere Pro 호환 네이티브 V1+V2 `Basic Motion` + `Crop` 필터로 출력하며 `--split-style crop|fit`, `--split-gap 4`, `--camera-crop-x` 옵션을 지원합니다.
+- **Stage 3B (보조 경로)**: 요청 시 동기화 마스터에서 하드웨어 가속 렌더링을 수행하여 `final_cut_full.mp4`를 출력하며, `SPLIT:` 구간은 Stage 3A와 동일한 프레이밍·구분선 기하학으로 온디맨드 분할 합성합니다.
 
 ---
 

@@ -54,6 +54,13 @@ try:
         format_edl_timestamp,
     )
     from modules.time_utils import ensure_ffmpeg_in_path
+    from modules.edl_layout import normalize_edl_rows_eyeline
+    from modules.camera_framing import (
+        FRAMING_FILENAME,
+        calibrate_camera_framing,
+        load_camera_framing,
+        format_framing_prompt_context,
+    )
 except ImportError:
     from scripts.modules.llm_client import get_vertex_client, resolve_thinking_level
     from scripts.modules.gcp_client import (
@@ -77,6 +84,13 @@ except ImportError:
         format_edl_timestamp,
     )
     from scripts.modules.time_utils import ensure_ffmpeg_in_path
+    from scripts.modules.edl_layout import normalize_edl_rows_eyeline
+    from scripts.modules.camera_framing import (
+        FRAMING_FILENAME,
+        calibrate_camera_framing,
+        load_camera_framing,
+        format_framing_prompt_context,
+    )
 
 
 DEFAULT_PROMPT_TEMPLATE_PATHS = [
@@ -542,6 +556,12 @@ def main():
                         help="Maximum allowed gap in seconds between consecutive EDL cuts (default: 0.05)")
     parser.add_argument("--edl-known-cameras", default=None,
                         help=r"Comma-separated list of expected camera names, e.g. CAM1,CAM2 (default: ^CAM\d+$)")
+    parser.add_argument("--no-auto-framing", action="store_true",
+                        help="Skip automatic high-res keyframe subject framing & eyeline calibration (camera_framing.json)")
+    parser.add_argument("--refresh-framing", action="store_true",
+                        help="Force re-calibration of camera_framing.json even if a cached file already exists")
+    parser.add_argument("--framing-samples", type=int, default=3,
+                        help="Number of representative keyframes sampled per camera for framing calibration (default: 3)")
 
     args = parser.parse_args()
 
@@ -605,6 +625,49 @@ def main():
         )
     else:
         local_video_path = ensure_agentic_ready_video(args.video)
+
+    known_cams_arg = [c.strip() for c in args.edl_known_cameras.split(",") if c.strip()] if args.edl_known_cameras else None
+
+    # Automatic camera subject framing & eyeline calibration (camera_framing.json)
+    framing_json_path = os.path.join(out_dir, FRAMING_FILENAME)
+    framing_data = {}
+    if not args.no_auto_framing:
+        if not args.refresh_framing and os.path.isfile(framing_json_path):
+            framing_data = load_camera_framing(framing_json_path)
+            if framing_data.get("cameras"):
+                print(f"  • Loaded cached camera framing & eyeline metadata: {framing_json_path}", flush=True)
+        elif local_video_path and os.path.isfile(local_video_path):
+            framing_media_dir = os.path.dirname(os.path.abspath(local_video_path))
+            print("  • Running automatic keyframe subject framing & eyeline calibration...", flush=True)
+            try:
+                framing_data = calibrate_camera_framing(
+                    media_dir=framing_media_dir,
+                    client=genai_client,
+                    output_path=framing_json_path,
+                    grid_video_path=local_video_path,
+                    model=args.model,
+                    num_samples=max(1, int(args.framing_samples)),
+                    known_cameras=known_cams_arg,
+                )
+                if framing_data.get("cameras"):
+                    print(f"  ✓ Camera framing metadata saved to: {framing_json_path}", flush=True)
+                    for cname, cinfo in sorted(framing_data["cameras"].items()):
+                        print(
+                            f"    • {cname}: shot={cinfo.get('shot_type')}, "
+                            f"facing={cinfo.get('facing_direction')}, "
+                            f"cx={cinfo.get('subject_center_x'):.2f}",
+                            flush=True,
+                        )
+            except Exception as framing_err:
+                print(
+                    f"  ⚠️ Camera framing calibration skipped ({framing_err}); continuing with default 0.5 center crop.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    framing_prompt_ctx = format_framing_prompt_context(framing_data)
+    if framing_prompt_ctx:
+        base_prompt_text = base_prompt_text + "\n\n---\n" + framing_prompt_ctx
 
     total_video_dur = _probe_video_duration_sec(local_video_path) if local_video_path else 1800.0
     use_silence_segmentation = (
@@ -796,8 +859,17 @@ def main():
             print(f"  • Raw model output saved to: {raw_debug_path}")
             sys.exit(1)
 
+        # Deterministic eyeline order normalization for SPLIT:LEFT+RIGHT rows
+        if framing_data.get("cameras"):
+            csv_rows, eyeline_swaps = normalize_edl_rows_eyeline(csv_rows, framing_data)
+            if eyeline_swaps > 0:
+                print(
+                    f"  ✓ Auto-corrected {eyeline_swaps} SPLIT shot(s) to face-to-face eyeline order using {FRAMING_FILENAME}.",
+                    flush=True,
+                )
+
         # Validate EDL semantics
-        known_cams = [c.strip() for c in args.edl_known_cameras.split(",") if c.strip()] if args.edl_known_cameras else None
+        known_cams = known_cams_arg
         validation_result = validate_edl_rows(
             csv_rows, known_cameras=known_cams, max_gap_sec=args.edl_max_gap_sec, lang=args.lang
         )

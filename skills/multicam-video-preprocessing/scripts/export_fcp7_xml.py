@@ -38,9 +38,31 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from modules.edl_validator import validate_edl_file, format_validation_report
     from modules.time_utils import ensure_ffmpeg_in_path
+    from modules.edl_layout import (
+        DEFAULT_SPLIT_GAP_PX,
+        DEFAULT_SPLIT_STYLE,
+        SPLIT_LAYOUT,
+        VALID_SPLIT_STYLES,
+        compute_split_geometry,
+        parse_camera_crop_x_overrides,
+        parse_camera_spec,
+        resolve_camera_center_x,
+    )
+    from modules.camera_framing import FRAMING_FILENAME, load_camera_framing
 except ImportError:
     from scripts.modules.edl_validator import validate_edl_file, format_validation_report
     from scripts.modules.time_utils import ensure_ffmpeg_in_path
+    from scripts.modules.edl_layout import (
+        DEFAULT_SPLIT_GAP_PX,
+        DEFAULT_SPLIT_STYLE,
+        SPLIT_LAYOUT,
+        VALID_SPLIT_STYLES,
+        compute_split_geometry,
+        parse_camera_crop_x_overrides,
+        parse_camera_spec,
+        resolve_camera_center_x,
+    )
+    from scripts.modules.camera_framing import FRAMING_FILENAME, load_camera_framing
 
 
 DEFAULT_FPS = 30
@@ -245,13 +267,105 @@ def create_file_node(file_id, filename, file_url, timebase, duration, width, hei
                     </file>"""
 
 
+def _xml_escape(text):
+    """Escape XML special characters cleanly."""
+    return (
+        str(text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def create_split_motion_crop_filters(panel_geom):
+    """
+    Generate standard FCP7 XML v4 (xmeml) Basic Motion + Crop filter blocks
+    for a split-screen panel (DaVinci Resolve primary, Premiere Pro compatible).
+    """
+    scale = float(panel_geom.get("xml_scale", 100.0))
+    horiz = float(panel_geom.get("xml_center_horiz", 0.0))
+    vert = float(panel_geom.get("xml_center_vert", 0.0))
+    crop_l = float(panel_geom.get("xml_crop_left_pct", 0.0))
+    crop_r = float(panel_geom.get("xml_crop_right_pct", 0.0))
+
+    filters_xml = f"""
+                    <filter>
+                        <effect>
+                            <name>Basic Motion</name>
+                            <effectid>basic</effectid>
+                            <effectcategory>motion</effectcategory>
+                            <effecttype>motion</effecttype>
+                            <mediatype>video</mediatype>
+                            <parameter authoringApp="FinalCutPro">
+                                <parameterid>scale</parameterid>
+                                <name>Scale</name>
+                                <valuemin>0</valuemin>
+                                <valuemax>1000</valuemax>
+                                <value>{scale:.4f}</value>
+                            </parameter>
+                            <parameter authoringApp="FinalCutPro">
+                                <parameterid>center</parameterid>
+                                <name>Center</name>
+                                <value>
+                                    <horiz>{horiz:.6f}</horiz>
+                                    <vert>{vert:.6f}</vert>
+                                </value>
+                            </parameter>
+                        </effect>
+                    </filter>"""
+
+    if crop_l > 0.0 or crop_r > 0.0:
+        filters_xml += f"""
+                    <filter>
+                        <effect>
+                            <name>Crop</name>
+                            <effectid>crop</effectid>
+                            <effectcategory>motion</effectcategory>
+                            <effecttype>motion</effecttype>
+                            <mediatype>video</mediatype>
+                            <parameter authoringApp="FinalCutPro">
+                                <parameterid>left</parameterid>
+                                <name>Left</name>
+                                <valuemin>0</valuemin>
+                                <valuemax>100</valuemax>
+                                <value>{crop_l:.4f}</value>
+                            </parameter>
+                            <parameter authoringApp="FinalCutPro">
+                                <parameterid>right</parameterid>
+                                <name>Right</name>
+                                <valuemin>0</valuemin>
+                                <valuemax>100</valuemax>
+                                <value>{crop_r:.4f}</value>
+                            </parameter>
+                            <parameter authoringApp="FinalCutPro">
+                                <parameterid>top</parameterid>
+                                <name>Top</name>
+                                <valuemin>0</valuemin>
+                                <valuemax>100</valuemax>
+                                <value>0</value>
+                            </parameter>
+                            <parameter authoringApp="FinalCutPro">
+                                <parameterid>bottom</parameterid>
+                                <name>Bottom</name>
+                                <valuemin>0</valuemin>
+                                <valuemax>100</valuemax>
+                                <value>0</value>
+                            </parameter>
+                        </effect>
+                    </filter>"""
+
+    return filters_xml
+
+
 def build_fcp7_xml_sequence(all_part_clips, part_audio_list=None, seq_name="final_cut_full",
                             fps=DEFAULT_FPS, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
                             drop_frame=False):
     """
     Construct standard Final Cut Pro 7 XML (xmeml version 4) content matching working reference.
+    Supports both single-track sequences (V1 only) and multi-track split-screen sequences (V1 + V2).
     """
-    total_timeline_duration = all_part_clips[-1]["timeline_end"] if all_part_clips else 0
+    total_timeline_duration = max((c["timeline_end"] for c in all_part_clips), default=0)
     timebase, is_ntsc = resolve_fps_characteristics(fps)
     ntsc_str = "TRUE" if is_ntsc else "FALSE"
     display_format = "DF" if drop_frame else "NDF"
@@ -260,7 +374,7 @@ def build_fcp7_xml_sequence(all_part_clips, part_audio_list=None, seq_name="fina
 <!DOCTYPE xmeml>
 <xmeml version="4">
 <sequence id="sequence-1">
-    <name>{seq_name}</name>
+    <name>{_xml_escape(seq_name)}</name>
     <duration>{total_timeline_duration}</duration>
     <rate>
         <timebase>{timebase}</timebase>
@@ -285,35 +399,60 @@ def build_fcp7_xml_sequence(all_part_clips, part_audio_list=None, seq_name="fina
                     <pixelaspectratio>square</pixelaspectratio>
                 </samplecharacteristics>
             </format>
-            <track>
 """
 
-    xml_video_body = ""
+    tracks_by_idx = {}
+    for clip in all_part_clips:
+        t_idx = int(clip.get("track", 1))
+        tracks_by_idx.setdefault(t_idx, []).append(clip)
+    if not tracks_by_idx:
+        tracks_by_idx[1] = []
+
+    xml_video_tracks = ""
     file_id_map = {}
 
-    for i, clip in enumerate(all_part_clips, start=1):
-        cam_key = clip["camera"]
-        real_file_path = clip.get("file_path") or f"MISSING_{cam_key}.mp4"
-        file_url = format_path_for_xml(real_file_path)
-        filename = Path(real_file_path).name
+    for track_num in sorted(tracks_by_idx.keys()):
+        track_clips = tracks_by_idx[track_num]
+        xml_video_tracks += "            <track>\n"
+        for i, clip in enumerate(track_clips, start=1):
+            cam_key = clip["camera"]
+            clip_label = clip.get("clip_name") or cam_key
+            real_file_path = clip.get("file_path") or f"MISSING_{cam_key}.mp4"
+            file_url = format_path_for_xml(real_file_path)
+            filename = Path(real_file_path).name
 
-        lookup_key = cam_key
-        if lookup_key not in file_id_map:
-            file_id_map[lookup_key] = f"masterclip-{lookup_key}"
+            lookup_key = cam_key
+            if lookup_key not in file_id_map:
+                file_id_map[lookup_key] = f"masterclip-{lookup_key}"
 
-        master_file_id = file_id_map[lookup_key]
-        clip_id = f"video-item-{i}"
-        clip_dur = clip["source_out"] - clip["source_in"]
+            master_file_id = file_id_map[lookup_key]
+            clip_id = f"video-item-{i}" if track_num == 1 else f"video-t{track_num}-item-{i}"
+            clip_dur = clip["source_out"] - clip["source_in"]
 
-        file_node = create_file_node(master_file_id, filename, file_url, timebase, total_timeline_duration + 50000, width, height, drop_frame=drop_frame)
+            file_node = create_file_node(
+                master_file_id, _xml_escape(filename), file_url, timebase,
+                total_timeline_duration + 50000, width, height, drop_frame=drop_frame
+            )
 
-        marker_color = "(255,0,0)" if "[強制]" in clip["rule"] else "(0,0,255)"
-        clean_rule = clip["rule"].replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
-        clean_reason = clip["reason"].replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+            marker_xml = ""
+            if clip.get("include_marker", True):
+                marker_color = "(255,0,0)" if "[強制]" in clip.get("rule", "") else "(0,0,255)"
+                clean_rule = _xml_escape(clip.get("rule", ""))
+                clean_reason = _xml_escape(clip.get("reason", ""))
+                marker_xml = f"""
+                    <marker>
+                        <name>{clean_rule}</name>
+                        <comment>{clean_reason}</comment>
+                        <in>{clip['source_in']}</in>
+                        <out>{clip['source_in'] + 1}</out>
+                        <rgb>{marker_color}</rgb>
+                    </marker>"""
 
-        xml_video_body += f"""
+            filter_xml = clip.get("filter_xml") or ""
+
+            xml_video_tracks += f"""
                 <clipitem id="{clip_id}">
-                    <name>{cam_key}</name>
+                    <name>{_xml_escape(clip_label)}</name>
                     <enabled>TRUE</enabled>
                     <duration>{clip_dur}</duration>
                     <rate><timebase>{timebase}</timebase></rate>
@@ -321,21 +460,12 @@ def build_fcp7_xml_sequence(all_part_clips, part_audio_list=None, seq_name="fina
                     <end>{clip['timeline_end']}</end>
                     <in>{clip['source_in']}</in>
                     <out>{clip['source_out']}</out>
-                    {file_node}
-                    <marker>
-                        <name>{clean_rule}</name>
-                        <comment>{clean_reason}</comment>
-                        <in>{clip['source_in']}</in>
-                        <out>{clip['source_in'] + 1}</out>
-                        <rgb>{marker_color}</rgb>
-                    </marker>
+                    {file_node}{filter_xml}{marker_xml}
                 </clipitem>
 """
+        xml_video_tracks += "            </track>\n"
 
-    xml_video_end = """
-            </track>
-        </video>
-"""
+    xml_video_end = "        </video>\n"
 
     # Audio Track Section: Master host audio (CAM1)
     part_audio_list = part_audio_list or []
@@ -377,13 +507,15 @@ def build_fcp7_xml_sequence(all_part_clips, part_audio_list=None, seq_name="fina
         xml_audio_body = "<audio></audio>"
 
     xml_footer = "</media></sequence></xmeml>\n"
-    return xml_header + xml_video_body + xml_video_end + xml_audio_body + xml_footer
+    return xml_header + xml_video_tracks + xml_video_end + xml_audio_body + xml_footer
 
 
 def export_fcp7_xml_pipeline(edl_files, output_path=None, media_dir=None, sync_json=None,
                              fps=DEFAULT_FPS, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
                              use_raw_media=False, drop_frame=False, strict_edl=False,
-                             lang="en"):
+                             lang="en", split_style=DEFAULT_SPLIT_STYLE,
+                             split_gap=DEFAULT_SPLIT_GAP_PX, framing_json=None,
+                             camera_crop_x=None):
     """
     Main pipeline to convert sequential EDL CSVs into a continuous FCP7 XML sequence.
     """
@@ -430,6 +562,21 @@ def export_fcp7_xml_pipeline(edl_files, output_path=None, media_dir=None, sync_j
 
     # Auto-discover camera files in media directory
     cam_map = auto_discover_camera_files(media_dir)
+
+    # Load camera_framing.json & optional manual crop-x overrides for SPLIT shots
+    first_edl_dir = os.path.dirname(os.path.abspath(edl_files[0]))
+    framing_data = {}
+    if framing_json:
+        framing_data = load_camera_framing(framing_json)
+    else:
+        framing_data = load_camera_framing(media_dir) or load_camera_framing(first_edl_dir)
+    crop_x_overrides = parse_camera_crop_x_overrides(camera_crop_x)
+
+    if framing_data.get("cameras"):
+        print(f"  • Camera Framing    : Loaded ({len(framing_data['cameras'])} cameras from {FRAMING_FILENAME})")
+    if crop_x_overrides:
+        print(f"  • Crop-X Overrides  : {crop_x_overrides}")
+    print(f"  • Split-Screen Mode : style={split_style}, gap={split_gap}px")
 
     # Prepare raw camera map & global trim offsets if use_raw_media is requested
     raw_cam_map = {}
@@ -478,6 +625,20 @@ def export_fcp7_xml_pipeline(edl_files, output_path=None, media_dir=None, sync_j
         edl_clip_count = len(records)
         edl_max_out_frame = 0
 
+        def _resolve_cam_source(single_cam_name, in_f, out_f):
+            c_clean = single_cam_name.strip()
+            c_upper = c_clean.upper()
+            if use_raw_media and c_upper in raw_offset_map:
+                raw_start_sec = raw_offset_map[c_upper]
+                global_offset_frames = int(round(raw_start_sec * fps))
+                return (
+                    raw_cam_map.get(c_upper) or cam_map.get(c_upper),
+                    global_offset_frames + in_f,
+                    global_offset_frames + out_f,
+                )
+            return cam_map.get(c_upper) or cam_map.get(c_clean), in_f, out_f
+
+        split_clip_count = 0
         for rec in records:
             in_frame = time_str_to_frames(rec["start_str"], fps)
             out_frame = time_str_to_frames(rec["end_str"], fps)
@@ -485,33 +646,72 @@ def export_fcp7_xml_pipeline(edl_files, output_path=None, media_dir=None, sync_j
                 edl_max_out_frame = out_frame
 
             cam_name = rec["camera"].strip()
-            cam_upper = cam_name.upper()
+            spec = parse_camera_spec(cam_name)
 
-            # Resolve file path and frame points
-            if use_raw_media and cam_upper in raw_offset_map:
-                raw_start_sec = raw_offset_map[cam_upper]
-                global_offset_frames = int(round(raw_start_sec * fps))
-                source_in = global_offset_frames + in_frame
-                source_out = global_offset_frames + out_frame
-                fpath = raw_cam_map.get(cam_upper) or cam_map.get(cam_upper)
+            if spec.layout == SPLIT_LAYOUT and spec.is_valid_syntax and len(spec.cameras) == 2:
+                left_cam, right_cam = spec.cameras
+                fpath_l, src_in_l, src_out_l = _resolve_cam_source(left_cam, in_frame, out_frame)
+                fpath_r, src_in_r, src_out_r = _resolve_cam_source(right_cam, in_frame, out_frame)
+
+                cx_l = resolve_camera_center_x(left_cam, framing_data, crop_x_overrides)
+                cx_r = resolve_camera_center_x(right_cam, framing_data, crop_x_overrides)
+                geom = compute_split_geometry(
+                    cx_left=cx_l,
+                    cx_right=cx_r,
+                    canvas_width=width,
+                    canvas_height=height,
+                    style=split_style,
+                    gap_px=split_gap,
+                )
+
+                all_timeline_clips.append({
+                    "camera": left_cam,
+                    "clip_name": f"{left_cam} [SPLIT-L]",
+                    "file_path": fpath_l,
+                    "source_in": src_in_l,
+                    "source_out": src_out_l,
+                    "timeline_start": accumulated_offset + in_frame,
+                    "timeline_end": accumulated_offset + out_frame,
+                    "rule": rec["rule"],
+                    "reason": rec["reason"],
+                    "track": 1,
+                    "filter_xml": create_split_motion_crop_filters(geom["left"]),
+                    "include_marker": True,
+                })
+                all_timeline_clips.append({
+                    "camera": right_cam,
+                    "clip_name": f"{right_cam} [SPLIT-R]",
+                    "file_path": fpath_r,
+                    "source_in": src_in_r,
+                    "source_out": src_out_r,
+                    "timeline_start": accumulated_offset + in_frame,
+                    "timeline_end": accumulated_offset + out_frame,
+                    "rule": rec["rule"],
+                    "reason": rec["reason"],
+                    "track": 2,
+                    "filter_xml": create_split_motion_crop_filters(geom["right"]),
+                    "include_marker": False,
+                })
+                split_clip_count += 1
             else:
-                fpath = cam_map.get(cam_upper) or cam_map.get(cam_name)
-                source_in = in_frame
-                source_out = out_frame
-
-            all_timeline_clips.append({
-                "camera": cam_name,
-                "file_path": fpath,
-                "source_in": source_in,
-                "source_out": source_out,
-                "timeline_start": accumulated_offset + in_frame,
-                "timeline_end": accumulated_offset + out_frame,
-                "rule": rec["rule"],
-                "reason": rec["reason"]
-            })
+                fpath, source_in, source_out = _resolve_cam_source(cam_name, in_frame, out_frame)
+                all_timeline_clips.append({
+                    "camera": cam_name,
+                    "file_path": fpath,
+                    "source_in": source_in,
+                    "source_out": source_out,
+                    "timeline_start": accumulated_offset + in_frame,
+                    "timeline_end": accumulated_offset + out_frame,
+                    "rule": rec["rule"],
+                    "reason": rec["reason"],
+                    "track": 1,
+                    "filter_xml": "",
+                    "include_marker": True,
+                })
 
         edl_dur_sec = edl_max_out_frame / fps
-        print(f"  [EDL {edl_idx}/{num_edls}] {edl_bname:<20} | {edl_clip_count} cuts | Duration: {edl_dur_sec:.2f}s")
+        split_note = f" ({split_clip_count} split-screen)" if split_clip_count else ""
+        print(f"  [EDL {edl_idx}/{num_edls}] {edl_bname:<20} | {edl_clip_count} cuts{split_note} | Duration: {edl_dur_sec:.2f}s")
         accumulated_offset += edl_max_out_frame
 
     # Construct single continuous master host audio track (CAM1)
@@ -578,6 +778,14 @@ def main():
     parser.add_argument("--drop-frame", action="store_true", help="Enable drop-frame timecode (DF) for NTSC sequences (default: NDF)")
     parser.add_argument("--width", type=int, default=DEFAULT_WIDTH, help="Sequence width (default: 1920)")
     parser.add_argument("--height", type=int, default=DEFAULT_HEIGHT, help="Sequence height (default: 1080)")
+    parser.add_argument("--split-style", choices=list(VALID_SPLIT_STYLES), default=DEFAULT_SPLIT_STYLE,
+                        help="Split-screen framing style: 'crop' (50/50 full-height subject-centered crop, default) or 'fit' (16:9 side-by-side dual box)")
+    parser.add_argument("--split-gap", type=int, default=DEFAULT_SPLIT_GAP_PX,
+                        help="Center divider width in pixels for split-screen shots (default: 4, set 0 for seamless)")
+    parser.add_argument("--framing-json", default=None,
+                        help="Optional path to camera_framing.json (auto-discovered in media/EDL directory by default)")
+    parser.add_argument("--camera-crop-x", default=None,
+                        help="Manual normalized horizontal subject center overrides, e.g. 'CAM1=0.35,CAM2=0.65'")
 
     args = parser.parse_args()
 
@@ -619,7 +827,11 @@ def main():
             use_raw_media=args.use_raw_media,
             drop_frame=args.drop_frame,
             strict_edl=args.strict_edl,
-            lang=args.lang
+            lang=args.lang,
+            split_style=args.split_style,
+            split_gap=args.split_gap,
+            framing_json=args.framing_json,
+            camera_crop_x=args.camera_crop_x,
         )
     except Exception as e:
         print(f"\n[Error] FCP7 XML export failed: {e}", file=sys.stderr)

@@ -194,7 +194,7 @@ Antigravity では以下の 2 つの方法で実行します：
 3. **フレーム精度同期マスター出力 (`CAM*_synced.mp4`)**：ハードウェアアクセラレーション（`h264_videotoolbox` または `libx264`、`20 Mbps`）で再エンコードし、キーフレームずれを防止します。
 4. **全編コンパクトグリッド合成 (`multicam_merged_full.mp4`)**：2〜6 台の同期カメラを 1 枚のラベル付きキャンバス（$\le 1920 \times 1080$、各セル $\ge 640 \times 480$）に `10 fps`、`1.2 Mbps`、1 秒短 GOP で合成します。
 
-### Stage 2：Gemini 4 Hydrogen マルチモーダルラフカット＆無音検出スマート分割
+### Stage 2：Gemini 4 Hydrogen マルチモーダルラフカット、2 画面分割＆無音検出スマート分割
 1. **プリロールおよびカウントダウン除去**：カチンコ、マイクテスト、開始前カウントダウン（`5, 4, 3, 2, 1`）を除去し、`[Global_Start_Time, Global_Start_Time + 2.0s]` を検証して終了後の雑談を `Global_End_Time` でトリミングします。
 2. **Gemini 4 Hydrogen 標準マルチモーダル推論**：
    - デフォルトモデル `gemini-4-hydrogen`（**Vertex AI Gemini 4 Hydrogen**）を使用し、統合 `1M` トークンコンテキストウィンドウと思考・出力トークン共通の `65,536` `max_output_tokens` 上限を適用します。
@@ -203,11 +203,14 @@ Antigravity では以下の 2 つの方法で実行します：
    - 40 分（`2400s`）以下の動画は 1 パスで処理します。
    - 40 分を超える動画では、`generate_edl.py` が `ffmpeg silencedetect` と RMS エネルギー極小値で自然な発話休止点を検出し、`<output_dir>/_edl_chunks/` に一時分割します。
    - `gs://<bucket>/raw/edl_chunks/` 経由で並列 Vertex AI 推論を実行し、タイムスタンプをシフトして `edl_full.csv` に統合した後、`finally` ブロックでローカルおよび GCS の一時チャンクを削除します。
-4. **8 項目の決定論的 EDL 検証**：`E_NO_ROWS`、`E_PARSE_TIME`、`E_NEGATIVE_DURATION`、`E_NON_MONOTONIC`、`E_OVERLAP`、`E_EMPTY_CAMERA`、`W_UNKNOWN_CAMERA`、`W_GAP` を検証し、`edl_full.csv` と `edl_full_report.md` を出力します。
+4. **2 画面分割＆自動被写体フレーミング・視線キャリブレーション (`SPLIT:LEFT+RIGHT`)**：
+   - 高解像度キーフレームから Vertex AI Gemini 構造化 JSON で各カメラの水平中心位置 `subject_center_x`・視線方向・ショット種別を自動推定し、`camera_framing.json` に保存します（追加のローカル CV 依存なし）。
+   - インタビューテンプレートでは同時発話（`>= 2.5s`）やテンポの速い掛け合いで物理ツーショットを優先し、存在しない場合は `SPLIT:LEFT+RIGHT` を出力して対向視線が向かい合う順序に自動正規化します（同方向は反転しません）。
+5. **8 項目の決定論的 EDL 検証**：単一カメラおよび `SPLIT:` 複合表記を含む `E_NO_ROWS`、`E_PARSE_TIME`、`E_NEGATIVE_DURATION`、`E_NON_MONOTONIC`、`E_OVERLAP`、`E_EMPTY_CAMERA`、`W_UNKNOWN_CAMERA`、`W_GAP` を検証し、`edl_full.csv` と `edl_full_report.md` を出力します。
 
 ### Stage 3A & 3B：FCP7 XML タイムライン出力＆ハードウェア動画レンダリング
-- **Stage 3A（主要ルート）**：同期マスターを 1:1 タイムコード（`start == in`, `end == out`）でリンクし、NTSC 非整数フレームレート（`23.976`, `29.97`, `59.94`）およびドロップフレームに対応した `final_cut_full.xml` を出力します。
-- **Stage 3B（副ルート）**：ユーザーの指示に応じて同期マスターからシングルパス・ハードウェアレンダリングを実行し、`final_cut_full.mp4` を出力します。
+- **Stage 3A（主要ルート）**：同期マスターを 1:1 タイムコード（`start == in`, `end == out`）でリンクし、NTSC 非整数フレームレート（`23.976`, `29.97`, `59.94`）およびドロップフレームに対応した `final_cut_full.xml` を出力します。`SPLIT:` 区間は DaVinci Resolve / Premiere Pro 向けのネイティブ V1+V2 `Basic Motion` + `Crop` フィルタを出力し、`--split-style crop|fit`、`--split-gap 4`、`--camera-crop-x` に対応します。
+- **Stage 3B（副ルート）**：ユーザーの指示に応じて同期マスターからハードウェアレンダリングを実行して `final_cut_full.mp4` を出力し、`SPLIT:` 区間は Stage 3A と同一の構図・境界線ジオメトリでオンデマンド分割合成します。
 
 ---
 
